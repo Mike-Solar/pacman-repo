@@ -2,7 +2,7 @@
 """上游版本检查（GitHub/npm/vscode 官方源，不碰 AUR）。
 发现新版 → 直接改 vendored PKGBUILD 的版本变量和 pkgrel，输出 build-list.txt。
 PKGBUILD 是唯一事实来源，versions.json 只做记录。"""
-import json, os, re, urllib.request
+import json, os, re, subprocess, urllib.request
 
 def fetch_json(url, accept="application/vnd.github+json"):
     headers = {"User-Agent": "mikesolar-repo", "Accept": accept}
@@ -77,20 +77,18 @@ for pkg in sorted(os.listdir("pkgs")):
         print(f"{pkg}: 上游检查失败 ({e})，跳过")
         continue
     if new and cur_cmp != new:
-        print(f"{pkg}: {cur} → {new}  [构建: 上游新版]")
+        print(f"{pkg}: {cur} → {new}  [上游版本]")
         pv = new.replace("-", "") if meta.get("pkgver_strip_dash") else None
         # 派生变量（如 _tag）要写完整 tag（含前缀）；pkgver 本体则写裸版本号
         bv = meta["tag_prefix"] + new if (var != "pkgver" and meta.get("tag_prefix")) else new
         bump(pj, var, bv, pkgver_val=pv)
-        build.append(pkg)
-    elif published is not None and published != cur_full:
-        print(f"{pkg}: {cur_full} [构建: 已升版但未发布]")
-        build.append(pkg)
-    elif published is None:
-        print(f"{pkg}: {cur_full} [构建: 未发布过]")
+        cur_full = f"{cur_ver(pj, 'pkgver')}-{cur_ver(pj, 'pkgrel')}"
+    if published is None or int(subprocess.check_output(
+            ["vercmp", cur_full, published], text=True)) > 0:
+        print(f"{pkg}: {cur_full} [待发布]")
         build.append(pkg)
     else:
-        print(f"{pkg}: {cur} [最新]")
+        print(f"{pkg}: {published} [已发布；不重复构建或降级]")
 
 open("build-list.txt", "w").write("\n".join(build) + ("\n" if build else ""))
 print("待构建:", build or "无")

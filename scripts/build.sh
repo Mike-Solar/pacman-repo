@@ -5,6 +5,15 @@ export PACKAGER="sunyu (mikesolar pacman repo) <Mike-Solar@users.noreply.github.
 KEYID=62D63E707B5BA921
 
 pacman -Syu --noconfirm --needed base-devel git python sudo rclone gnupg pacman-contrib >/dev/null
+: > failed.txt
+: > published-list.txt
+if [ "${RESIGN_ALL:-0}" != "true" ]; then
+    python3 scripts/update.py
+    if [ ! -s build-list.txt ]; then
+        echo "全部最新，无事发生"
+        exit 0
+    fi
+fi
 useradd -m builder
 echo 'builder ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/builder
 
@@ -36,12 +45,53 @@ export RCLONE_CONFIG_R2_PROVIDER=Cloudflare
 export RCLONE_CONFIG_R2_ACCESS_KEY_ID="$R2_ACCESS_KEY_ID"
 export RCLONE_CONFIG_R2_SECRET_ACCESS_KEY="$R2_SECRET_ACCESS_KEY"
 export RCLONE_CONFIG_R2_ENDPOINT="$R2_ENDPOINT"
-rclone sync "r2:$R2_BUCKET/pacman" repo/ || true
+rclone copy "r2:$R2_BUCKET/pacman/x86_64" repo/x86_64/
+if python3 -c 'import json, sys; from pathlib import Path; p = Path("versions.json"); sys.exit(0 if p.exists() and json.loads(p.read_text()) else 1)'; then
+    # A nonempty ledger means a missing DB is not a legitimate first publish.
+    if [ ! -s repo/x86_64/mikesolar.db.tar.gz ]; then
+        test -s repo/x86_64/mikesolar.db
+    fi
+fi
+# Separate S3 objects cannot be updated atomically. Use a verified pair if the
+# preceding run stopped between uploading one name and its signature or alias.
+verify_downloaded_index() (
+    cd repo/x86_64
+    local base="mikesolar.$1"
+    if gpg --verify "$base.tar.gz.sig" "$base.tar.gz"; then
+        cp "$base.tar.gz" "$base"
+        cp "$base.tar.gz.sig" "$base.sig"
+    elif gpg --verify "$base.sig" "$base"; then
+        cp "$base" "$base.tar.gz"
+        cp "$base.sig" "$base.tar.gz.sig"
+    else
+        return 1
+    fi
+)
 
-# 已有仓库注册为本地源：包间依赖直接装（如 nipaplay→mimalloc2）
-if [ -f repo/x86_64/mikesolar.db ]; then
-    printf '[mikesolar]\nSigLevel = Never\nServer = file://%s/repo/x86_64\n' "$PWD" >> /etc/pacman.conf
+if [ -f repo/x86_64/mikesolar.db.tar.gz ] || [ -f repo/x86_64/mikesolar.db ]; then
+    verify_downloaded_index db
+    verify_downloaded_index files
+fi
+
+activate_local_repo() {
+    if ! grep -Fxq '[mikesolar]' /etc/pacman.conf; then
+        printf '[mikesolar]\nSigLevel = Never\nServer = file://%s/repo/x86_64\n' "$PWD" >> /etc/pacman.conf
+    fi
     pacman -Sy >/dev/null
+}
+
+materialize_indexes() (
+    cd repo/x86_64
+    for kind in db files; do
+        gpg --verify "mikesolar.$kind.tar.gz.sig" "mikesolar.$kind.tar.gz"
+        rm -f "mikesolar.$kind" "mikesolar.$kind.sig"
+        cp "mikesolar.$kind.tar.gz" "mikesolar.$kind"
+        cp "mikesolar.$kind.tar.gz.sig" "mikesolar.$kind.sig"
+    done
+)
+
+if [ -f repo/x86_64/mikesolar.db ]; then
+    activate_local_repo
 fi
 
 # 一次性模式：重签全部存量包
@@ -51,21 +101,11 @@ if [ "${RESIGN_ALL:-0}" = "true" ]; then
         [ -f "$f.sig" ] || gpg --batch --yes --detach-sign --local-user $KEYID "$f"
     done
     repo-add --sign --key $KEYID mikesolar.db.tar.gz ./*.pkg.tar.zst
-    # repo-add 生成的 db/files 及其 .sig 都是符号链接，全部展开为实体文件
-    rm -f mikesolar.db mikesolar.files mikesolar.db.sig mikesolar.files.sig
-    cp mikesolar.db.tar.gz mikesolar.db && cp mikesolar.files.tar.gz mikesolar.files
-    cp mikesolar.db.tar.gz.sig mikesolar.db.sig && cp mikesolar.files.tar.gz.sig mikesolar.files.sig
+    cp ./*.pkg.tar.zst ./*.pkg.tar.zst.sig ../../out/
     cd - >/dev/null
-    cp mikesolar.pub repo/
-    rclone sync repo/ "r2:$R2_BUCKET/pacman"
+    materialize_indexes
+    bash scripts/publish.sh out repo/x86_64
     echo "RESIGNED_ALL"
-    exit 0
-fi
-
-# 上游版本检查（vendored PKGBUILD 是唯一事实来源）
-python3 scripts/update.py
-if [ ! -s build-list.txt ]; then
-    echo "全部最新，无事发生"
     exit 0
 fi
 
@@ -82,8 +122,11 @@ while read -r pkg; do
     rm -rf /home/builder/build
     cp -r "pkgs/$pkg" /home/builder/build
     chown -R builder:builder /home/builder/build
-    # 版本变了 → 重算校验和（下载上游源码，可能需要几分钟）
-    runuser -u builder -- bash -c 'cd /home/builder/build && updpkgsums' || true
+    # Recalculate only for selected packages and do not build with stale hashes.
+    if ! runuser -u builder -- bash -c 'cd /home/builder/build && updpkgsums'; then
+        echo "CHECKSUM_FAIL $pkg" >> failed.txt
+        continue
+    fi
     build_ok() { (cd /home/builder/build && runuser -u builder -- makepkg -s "${extra_opts[@]}" --noconfirm --sign --key $KEYID) 2>&1 | tee /tmp/mk.log; }
     if ! build_ok; then
         # 上游 PGP 签名验证失败：自动导入缺失公钥重试一次
@@ -96,29 +139,30 @@ while read -r pkg; do
             echo "BUILD_FAIL $pkg" >> failed.txt; continue
         fi
     fi
-    if cp /home/builder/build/*.pkg.tar.zst /home/builder/build/*.sig repo/x86_64/ 2>/dev/null; then
-        # 就地更新本地源并签名 db，后续包的依赖即可安装。
-        # 只把本次新构建的包交给 repo-add：repo/x86_64 里可能还留着同名的旧版本，
-        # 把旧包一起传进去会让 db 条目被旧版本覆盖（repo-add 按通配符顺序处理）。
-        new_pkgs=()
-        for f in /home/builder/build/*.pkg.tar.zst; do
-            new_pkgs+=("$(basename "$f")")
-        done
-        (cd repo/x86_64 && repo-add --sign --key $KEYID mikesolar.db.tar.gz "${new_pkgs[@]}") && pacman -Sy >/dev/null
-        cp /home/builder/build/*.pkg.tar.zst out/ 2>/dev/null || true
-    else
+    shopt -s nullglob
+    artifacts=(/home/builder/build/*.pkg.tar.zst)
+    if (("${#artifacts[@]}" == 0)); then
         echo "NO_PKG $pkg" >> failed.txt
+        continue
     fi
+    new_pkgs=()
+    for f in "${artifacts[@]}"; do
+        test -s "$f.sig"
+        cp "$f" "$f.sig" repo/x86_64/
+        new_pkgs+=("$(basename "$f")")
+    done
+    # Abort immediately if the signed local index cannot be updated.
+    (cd repo/x86_64 && repo-add --sign --key "$KEYID" mikesolar.db.tar.gz "${new_pkgs[@]}")
+    for f in "${artifacts[@]}"; do
+        cp "$f" "$f.sig" out/
+    done
+    activate_local_repo
+    printf '%s\n' "$pkg" >> published-list.txt
 done < build-list.txt
 
-# 发布
-if ls out/*.pkg.tar.zst >/dev/null 2>&1; then
-    (cd repo/x86_64 && rm -f mikesolar.db mikesolar.files mikesolar.db.sig mikesolar.files.sig &&
-      cp mikesolar.db.tar.gz mikesolar.db && cp mikesolar.files.tar.gz mikesolar.files &&
-      cp mikesolar.db.tar.gz.sig mikesolar.db.sig && cp mikesolar.files.tar.gz.sig mikesolar.files.sig)
-    cp mikesolar.pub repo/ 2>/dev/null || true
-    rclone sync repo/ "r2:$R2_BUCKET/pacman"
+if [ -s published-list.txt ]; then
+    materialize_indexes
+    bash scripts/publish.sh out repo/x86_64
+    python3 scripts/finalize.py
     echo "REPO_UPDATED"
 fi
-
-python3 scripts/finalize.py

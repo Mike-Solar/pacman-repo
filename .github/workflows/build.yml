@@ -2,7 +2,7 @@ name: build-packages
 
 on:
   schedule:
-    - cron: "0 21 * * 3"   # 每周四 05:00 CST
+    - cron: "0 21 * * *"   # 每天 05:00 UTC+8
   workflow_dispatch:
     inputs:
       resign_all:
@@ -13,8 +13,13 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: mikesolar-r2-publish
+  cancel-in-progress: false
+
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     container:
       image: archlinux:latest
@@ -51,6 +56,13 @@ jobs:
             git push
           else
             echo "无版本变化"
+          fi
+
+      - name: Report failed packages
+        run: |
+          if [ -s failed.txt ]; then
+            cat failed.txt
+            exit 1
           fi
 
       - name: Build log on failure

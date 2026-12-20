@@ -32,11 +32,10 @@ Server = https://pacman.rjs04.com/pacman/$arch
 
 ## 工作方式
 
-- 每周四 05:00（CST）自动运行，也可 Actions 页面手动触发
-- `update.py` 按 `update.json` 查上游最新版 → 更新 vendored PKGBUILD 的 pkgver
-- Arch 容器中 `updpkgsums` 重算校验和 → `makepkg --sign` 构建并签名
-- `repo-add --sign` 更新 `mikesolar.db`（含 db 签名），rclone 同步到 R2
-- 触发构建的条件：上游新版、已升版未发布、从未发布
+- 每天 05:00（UTC+8）运行，可在 Actions 里手动触发；同一时间只允许一个任务发布。
+- `update.py` 根据官方版本和已发布版本筛选，版本没变则不打包、不访问 R2；手动修改配方后请递增 `pkgrel`。
+- 普通运行用 `makepkg --sign` 只打包待发布版本。下载现有仓库失败、索引验签或更新失败都会停止发布。
+- R2 先复制本次新增的软件包和签名，再更新签名索引；不会用 `sync` 删除远端对象。上传成功后才写入发布记录。手动重签模式不受增量构建限制。
 - 运行时依赖在 AUR 的包（如 `aerothemeplasma-desktop-zh` 依赖 `aeroshell-*`）在 `pkgs/<name>/` 放 `ci-deps`（容器内需安装的官方构建依赖）与 `ci-nodeps`（跳过 `makepkg -s` 的依赖解析），AUR 依赖仍保留在 PKGBUILD 的 `depends` 中
 
 ## 说明

@@ -5,13 +5,13 @@ import json, os, re
 vers = json.load(open("versions.json")) if os.path.exists("versions.json") else {}
 failed = set()
 if os.path.exists("failed.txt"):
-    failed = {l.replace("BUILD_FAIL", "").replace("NO_PKG", "").strip() for l in open("failed.txt")}
+    failed = {line.split(maxsplit=1)[-1].strip() for line in open("failed.txt") if line.strip()}
 
 def get(pk, name):
     m = re.search(rf"^{name}=['\"]?([^'\"\n]+)", open(f"pkgs/{pk}/PKGBUILD").read(), re.M)
     return m.group(1) if m else "?"
 
-built = [l.strip() for l in open("build-list.txt") if l.strip()]
+built = [l.strip() for l in open("published-list.txt") if l.strip()]
 for p in built:
     if p not in failed:
         vers[p] = f"{get(p, 'pkgver')}-{get(p, 'pkgrel')}"
